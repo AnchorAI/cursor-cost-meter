@@ -1,0 +1,274 @@
+import { lookupPrice, normalizeModel, Price, TEAM_TOKEN_RATE_EXEMPT_CACHE_READ, TEAM_TOKEN_RATE_PER_M } from './pricing';
+import { ChatRecord, ChatSummary, Message } from './store';
+
+export interface EstimateOptions {
+  cacheTtlMs: number;
+  charsPerToken: number;
+  teamTokenRate: boolean;
+  priceOverrides: Record<string, Partial<Price>>;
+  factors: Record<string, number>;
+}
+
+export const DEFAULT_OPTIONS: EstimateOptions = {
+  cacheTtlMs: 5 * 60 * 1000,
+  charsPerToken: 4,
+  teamTokenRate: false,
+  priceOverrides: {},
+  factors: {},
+};
+
+export interface CallEstimate {
+  startMs?: number;
+  endMs?: number;
+  contextTokens: number;
+  cachedTokens: number;
+  freshTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
+
+export interface TurnEstimate {
+  index: number;
+  userBubbleId?: string;
+  inherited: boolean;
+  model: string;
+  priceKey: string;
+  knownPrice: boolean;
+  included: boolean;
+  fast: boolean;
+  startMs?: number;
+  endMs?: number;
+  startContext: number;
+  endContext: number;
+  compacted: boolean;
+  calls: CallEstimate[];
+  freshTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  rawCostUsd: number;
+  factor: number;
+  costUsd: number;
+}
+
+export interface ChatEstimate {
+  chat: ChatSummary;
+  turns: TurnEstimate[];
+  subagents: ChatEstimate[];
+  ownBilledUsd: number;
+  ownIncludedUsd: number;
+  billedUsd: number;
+  includedUsd: number;
+  inheritedUsd: number;
+  modelCalls: number;
+  unknownModels: string[];
+  estimatedAt: number;
+}
+
+const DEFAULT_FIXED_OVERHEAD_TOKENS = 12_000;
+const THINKING_TOKENS_PER_MS = 0.06;
+const DEFAULT_TEXT_TOKENS = 150;
+const DEFAULT_TOOL_ARGS_TOKENS = 80;
+const PER_CALL_OVERHEAD_TOKENS = 20;
+const TOOL_RESULT_GROWTH_TOKENS = 1_500;
+const SAME_RESPONSE_GAP_MS = 1_500;
+
+// Cursor numbers the parallel tool calls of one xAI response as call-<uuid>-<n>.
+function responseGroup(toolCallId?: string): string | undefined {
+  return toolCallId?.match(/^call-([0-9a-f-]{36})-\d+/i)?.[1];
+}
+
+export function segmentCalls(messages: Message[]): Message[][] {
+  const calls: Message[][] = [];
+  let cur: Message[] | undefined;
+  let hasContent = false;
+  let hasTool = false;
+  let group: string | undefined;
+  let lastToolStart: number | undefined;
+  let maxCompleted: number | undefined;
+
+  for (const m of messages) {
+    if (m.isUser || !(m.hasThinking || m.hasText || m.isTool)) continue;
+    let startNew = !cur;
+    if (cur) {
+      if (m.hasThinking && hasContent) {
+        startNew = true;
+      } else if (m.hasText && !m.isTool && hasTool) {
+        startNew = true;
+      } else if (m.isTool && hasTool) {
+        const g = responseGroup(m.toolCallId);
+        if (g && group) startNew = g !== group;
+        else if (m.startedAtMs !== undefined && lastToolStart !== undefined)
+          startNew =
+            m.startedAtMs - lastToolStart > SAME_RESPONSE_GAP_MS &&
+            (maxCompleted === undefined || m.startedAtMs >= maxCompleted);
+        else startNew = true;
+      }
+    }
+    if (startNew) {
+      cur = [];
+      calls.push(cur);
+      hasContent = false;
+      hasTool = false;
+      group = undefined;
+      lastToolStart = undefined;
+      maxCompleted = undefined;
+    }
+    cur!.push(m);
+    if (m.hasText || m.isTool) hasContent = true;
+    if (m.isTool) {
+      hasTool = true;
+      group = group ?? responseGroup(m.toolCallId);
+      if (m.startedAtMs !== undefined) lastToolStart = m.startedAtMs;
+      if (m.completedAtMs !== undefined) maxCompleted = Math.max(maxCompleted ?? 0, m.completedAtMs);
+    }
+  }
+  return calls;
+}
+
+function outputTokens(call: Message[], cpt: number): number {
+  let tokens = PER_CALL_OVERHEAD_TOKENS;
+  for (const m of call) {
+    if (m.hasThinking) {
+      tokens += m.thinkingChars > 0 ? m.thinkingChars / cpt : (m.thinkingDurationMs ?? 2_000) * THINKING_TOKENS_PER_MS;
+    }
+    if (m.hasText) tokens += m.hasRow ? m.textChars / cpt : DEFAULT_TEXT_TOKENS;
+    if (m.isTool) tokens += m.hasRow ? m.argsChars / cpt : DEFAULT_TOOL_ARGS_TOKENS;
+  }
+  return Math.round(tokens);
+}
+
+function timeBounds(msgs: Message[]): { startMs?: number; endMs?: number } {
+  let startMs: number | undefined;
+  let endMs: number | undefined;
+  for (const m of msgs) {
+    if (m.startedAtMs !== undefined) startMs = Math.min(startMs ?? Infinity, m.startedAtMs);
+    const end = m.completedAtMs ?? m.startedAtMs;
+    if (end !== undefined) endMs = Math.max(endMs ?? 0, end);
+  }
+  return { startMs, endMs };
+}
+
+interface RawTurn {
+  user?: Message;
+  assistant: Message[];
+}
+
+function splitTurns(messages: Message[]): RawTurn[] {
+  const turns: RawTurn[] = [];
+  for (const m of messages) {
+    if (m.isUser) turns.push({ user: m, assistant: [] });
+    else if (turns.length) turns[turns.length - 1].assistant.push(m);
+    else turns.push({ assistant: [m] });
+  }
+  return turns;
+}
+
+export function estimateChat(
+  record: ChatRecord,
+  opts: EstimateOptions = DEFAULT_OPTIONS,
+  subagents: ChatEstimate[] = [],
+  inheritedUserBubbles: ReadonlySet<string> = new Set(),
+): ChatEstimate {
+  const cpt = opts.charsPerToken;
+  const raw = splitTurns(record.messages);
+  const configured = record.modelName ? normalizeModel(record.modelName) : undefined;
+  const turns: TurnEstimate[] = [];
+  const unknown = new Set<string>();
+  let prev: { key: string; ctx: number; endMs?: number } | undefined;
+
+  raw.forEach((t, i) => {
+    const model = t.user?.modelName ?? record.modelName ?? 'unknown';
+    const sameAsConfigured = configured !== undefined && normalizeModel(model).startsWith(configured);
+    const fast = sameAsConfigured && record.modelParams.fast === 'true';
+    let match = lookupPrice(model, opts.priceOverrides);
+    let fastMultiplier = 1;
+    if (fast) {
+      const fastMatch = lookupPrice(`${model}-fast`, opts.priceOverrides);
+      if (fastMatch.known && fastMatch.key !== match.key) match = fastMatch;
+      else fastMultiplier = match.price.fastMultiplier ?? 1;
+    }
+    if (!match.known) unknown.add(model);
+    const price = match.price;
+
+    const userTokens = (t.user?.textChars ?? 0) / cpt;
+    const startContext =
+      (t.user?.contextTokensAtCreation ??
+        (i === 0 ? record.fixedOverheadTokens ?? DEFAULT_FIXED_OVERHEAD_TOKENS : turns[i - 1].endContext)) + userTokens;
+
+    const segments = segmentCalls(t.assistant);
+    const outs = segments.map((s) => outputTokens(s, cpt));
+    const nextStart = raw[i + 1]?.user?.contextTokensAtCreation;
+    let endContext =
+      nextStart ??
+      (i === raw.length - 1 && record.contextTokensUsed !== undefined
+        ? record.contextTokensUsed
+        : startContext + outs.reduce((a, b) => a + b, 0) + TOOL_RESULT_GROWTH_TOKENS * segments.length);
+    const compacted = endContext < startContext;
+    if (compacted) endContext = startContext;
+
+    const calls: CallEstimate[] = segments.map((seg, j) => {
+      const { startMs, endMs } = timeBounds(seg);
+      const ctx = Math.round(startContext + ((endContext - startContext) * j) / segments.length);
+      const withinTtl =
+        prev?.endMs === undefined || startMs === undefined ? true : startMs - prev.endMs <= opts.cacheTtlMs;
+      const cached = prev && prev.key === match.key && withinTtl ? Math.min(prev.ctx, ctx) : 0;
+      const fresh = ctx - cached;
+      const out = outs[j];
+      const longContext =
+        price.longContextThreshold && ctx > price.longContextThreshold ? price.longContextMultiplier ?? 1 : 1;
+      let usd =
+        ((cached * price.cacheRead + fresh * (price.cacheWrite ?? price.input) + out * price.output) / 1e6) *
+        longContext *
+        fastMultiplier;
+      if (opts.teamTokenRate && !price.included && price.cacheRead >= TEAM_TOKEN_RATE_EXEMPT_CACHE_READ) {
+        usd += ((ctx + out) * TEAM_TOKEN_RATE_PER_M) / 1e6;
+      }
+      prev = { key: match.key, ctx, endMs: endMs ?? startMs };
+      return { startMs, endMs, contextTokens: ctx, cachedTokens: cached, freshTokens: fresh, outputTokens: out, costUsd: usd };
+    });
+
+    const rawCost = calls.reduce((a, c) => a + c.costUsd, 0);
+    const factor = opts.factors[match.key] ?? opts.factors['*'] ?? 1;
+    const bounds = timeBounds([...(t.user ? [t.user] : []), ...t.assistant]);
+    turns.push({
+      index: i + 1,
+      userBubbleId: t.user?.bubbleId,
+      inherited: t.user !== undefined && inheritedUserBubbles.has(t.user.bubbleId),
+      model,
+      priceKey: match.key,
+      knownPrice: match.known,
+      included: price.included === true,
+      fast,
+      startMs: t.user?.startedAtMs ?? bounds.startMs,
+      endMs: bounds.endMs,
+      startContext: Math.round(startContext),
+      endContext: Math.round(endContext),
+      compacted,
+      calls,
+      freshTokens: calls.reduce((a, c) => a + c.freshTokens, 0),
+      cachedTokens: calls.reduce((a, c) => a + c.cachedTokens, 0),
+      outputTokens: calls.reduce((a, c) => a + c.outputTokens, 0),
+      rawCostUsd: rawCost,
+      factor,
+      costUsd: rawCost * factor,
+    });
+  });
+
+  const own = turns.filter((t) => !t.inherited);
+  const ownBilled = own.filter((t) => !t.included).reduce((a, t) => a + t.costUsd, 0);
+  const ownIncluded = own.filter((t) => t.included).reduce((a, t) => a + t.costUsd, 0);
+  for (const s of subagents) for (const m of s.unknownModels) unknown.add(m);
+  return {
+    chat: record.summary,
+    turns,
+    subagents,
+    ownBilledUsd: ownBilled,
+    ownIncludedUsd: ownIncluded,
+    billedUsd: ownBilled + subagents.reduce((a, s) => a + s.billedUsd, 0),
+    includedUsd: ownIncluded + subagents.reduce((a, s) => a + s.includedUsd, 0),
+    inheritedUsd: turns.filter((t) => t.inherited).reduce((a, t) => a + t.costUsd, 0),
+    modelCalls: own.reduce((a, t) => a + t.calls.length, 0) + subagents.reduce((a, s) => a + s.modelCalls, 0),
+    unknownModels: [...unknown],
+    estimatedAt: Date.now(),
+  };
+}

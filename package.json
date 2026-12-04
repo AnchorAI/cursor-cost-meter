@@ -1,0 +1,141 @@
+{
+  "name": "cursor-cost-meter",
+  "displayName": "Cursor Cost Meter",
+  "description": "Estimates what each Cursor chat has cost so far, live, from Cursor's local chat records.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "cursorCostMeter.refresh",
+        "title": "Refresh",
+        "category": "Cost Meter",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "cursorCostMeter.showDetails",
+        "title": "Show Chat Cost Details",
+        "category": "Cost Meter"
+      },
+      {
+        "command": "cursorCostMeter.importUsageCsv",
+        "title": "Import Usage CSV for Calibration",
+        "category": "Cost Meter"
+      },
+      {
+        "command": "cursorCostMeter.resetCalibration",
+        "title": "Reset Calibration",
+        "category": "Cost Meter"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "cursorCostMeter.chats",
+          "name": "Chat Costs"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "cursorCostMeter.refresh",
+          "when": "view == cursorCostMeter.chats",
+          "group": "navigation"
+        },
+        {
+          "command": "cursorCostMeter.importUsageCsv",
+          "when": "view == cursorCostMeter.chats"
+        },
+        {
+          "command": "cursorCostMeter.resetCalibration",
+          "when": "view == cursorCostMeter.chats"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "cursorCostMeter.showDetails",
+          "when": "view == cursorCostMeter.chats && viewItem == chat"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Cursor Cost Meter",
+      "properties": {
+        "cursorCostMeter.pollIntervalSeconds": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "How often to re-read Cursor's chat records while the window is focused."
+        },
+        "cursorCostMeter.scope": {
+          "type": "string",
+          "enum": [
+            "window",
+            "all"
+          ],
+          "default": "window",
+          "description": "Show chats from this window's workspace only, or from every workspace."
+        },
+        "cursorCostMeter.recentChats": {
+          "type": "number",
+          "default": 25,
+          "minimum": 1,
+          "description": "How many recent chats to list in the Chat Costs view."
+        },
+        "cursorCostMeter.cacheTtlMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Provider prompt-cache lifetime. A model call that starts longer than this after the previous one is priced as uncached."
+        },
+        "cursorCostMeter.charsPerToken": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "description": "Characters per token used to estimate output tokens from stored text."
+        },
+        "cursorCostMeter.teamTokenRate": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add the $0.25 per million token rate that Teams and Enterprise pay on eligible third-party models."
+        },
+        "cursorCostMeter.priceOverrides": {
+          "type": "object",
+          "default": {},
+          "markdownDescription": "Per-model prices in dollars per million tokens, keyed by model id (for example `claude-opus-5-5`). Each value can set `input`, `cacheWrite`, `cacheRead`, `output`, and `included`. Overrides and additions to the built-in table."
+        },
+        "cursorCostMeter.databasePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to Cursor's state.vscdb. Leave empty to use the default location for this OS."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "test": "npm run compile && node --test out/test/*.test.js",
+    "estimate": "node out/src/cli.js",
+    "package": "npm run compile && vsce package --no-dependencies --allow-missing-repository --skip-license"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.7.0"
+  }
+}
