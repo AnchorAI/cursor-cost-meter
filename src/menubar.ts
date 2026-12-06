@@ -74,6 +74,12 @@ function chatMenu(e: ChatEstimate, latest: boolean): string[] {
   return lines;
 }
 
+// Kept short: on notched MacBooks, wide menu-bar items are the first to be hidden.
+function menuTitle(e: ChatEstimate): string {
+  if (e.billedUsd > 0 || e.includedUsd === 0) return usd(e.billedUsd);
+  return `${usd(e.includedUsd)} pool`;
+}
+
 function calibrationLine(c: Calibration | undefined): string {
   if (!c) return 'Not calibrated';
   const models = Object.entries(c.factors)
@@ -97,7 +103,7 @@ function render(db: Db): string[] {
     .reduce((a, b) => ({ billed: a.billed + b.billed, pool: a.pool + b.pool }), { billed: 0, pool: 0 });
 
   const latest = estimates[0];
-  const lines = [latest ? `${costLine(latest)} | sfimage=creditcard` : '— | sfimage=creditcard', '---'];
+  const lines = [`${latest ? menuTitle(latest) : '—'} | sfimage=creditcard`, '---'];
   if (!latest) lines.push('No Cursor chats yet');
   estimates.forEach((e, i) => lines.push(...chatMenu(e, i === 0)));
   lines.push(
