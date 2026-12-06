@@ -58,8 +58,13 @@ function sumSince(e: ChatEstimate, since: number): { billed: number; pool: numbe
   return total;
 }
 
+// SwiftBar can render submenu-only items as disabled after an in-place refresh; an action keeps them enabled.
+function chatLine(e: ChatEstimate, prefix: string): string {
+  return `${prefix}${clean(e.chat.name)}   ${costLine(e)} | length=${NAME_LENGTH + 24} ${action('--details', e.chat.id)}`;
+}
+
 function chatMenu(e: ChatEstimate, latest: boolean): string[] {
-  const lines = [`${latest ? '● ' : ''}${clean(e.chat.name)}   ${costLine(e)} | length=${NAME_LENGTH + 24}`];
+  const lines = [chatLine(e, latest ? '● ' : '')];
   const active = e.turns.filter((t) => t.calls.length > 0);
   const shown = active.slice(-MAX_TURNS_SHOWN);
   const earlier = active.slice(0, active.length - shown.length);
@@ -73,9 +78,7 @@ function chatMenu(e: ChatEstimate, latest: boolean): string[] {
     const shared = t.inherited ? ' (shared) | color=gray' : '';
     lines.push(`--Turn ${t.index} · ${clean(model)} · ${calls}   ${usd(t.costUsd)}${shared}`);
   }
-  for (const s of e.subagents) {
-    lines.push(`--Subagent: ${clean(s.chat.name)}   ${costLine(s)} | length=${NAME_LENGTH + 24}`);
-  }
+  for (const s of e.subagents) lines.push(chatLine(s, '--Subagent: '));
   lines.push('-----', `--Open breakdown | ${action('--details', e.chat.id)}`);
   return lines;
 }
