@@ -2,16 +2,19 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Calibration } from './calibration';
-import { defaultDatabasePath, Db, openDb } from './db';
-import { ChatEstimate } from './estimate';
-import { breakdownHtml, costLine, usd } from './format';
+import { Db, openDb } from './db';
+import { ChatEstimate, splitCost } from './estimate';
+import { breakdownHtml, calibrationLine, costLine, ESTIMATE_METHOD_NOTE, factorSummary, usd } from './format';
 import { Meter } from './meter';
 import {
+  clearCalibration,
+  databasePath,
   importUsageCsv,
   optionsFromConfig,
   readCalibration,
   readConfig,
   SHARED_DIR,
+  SharedConfig,
   writeCalibration,
 } from './shared';
 import { getChatSummary, listChats } from './store';
@@ -21,6 +24,15 @@ const PLUGIN_FILE = 'cursor-cost.10s.sh';
 const SWIFTBAR_DOMAIN = 'com.ameba.SwiftBar';
 const NAME_LENGTH = 48;
 const MAX_TURNS_SHOWN = 12;
+const DEFAULT_RECENT_CHATS = 15;
+const MAX_CHATS_TODAY = 500;
+
+interface Context {
+  db: Db;
+  cfg: SharedConfig;
+  calibration: Calibration | undefined;
+  meter: Meter;
+}
 
 function clean(s: string): string {
   return s.replace(/[|\r\n]+/g, ' ').replace(/^-+/, '–');
@@ -37,19 +49,13 @@ function action(...args: string[]): string {
 }
 
 function sumSince(e: ChatEstimate, since: number): { billed: number; pool: number } {
-  let billed = 0;
-  let pool = 0;
-  for (const t of e.turns) {
-    if (t.inherited || (t.startMs ?? 0) < since) continue;
-    if (t.included) pool += t.costUsd;
-    else billed += t.costUsd;
-  }
+  const total = splitCost(e.turns.filter((t) => (t.startMs ?? 0) >= since));
   for (const s of e.subagents) {
     const sub = sumSince(s, since);
-    billed += sub.billed;
-    pool += sub.pool;
+    total.billed += sub.billed;
+    total.pool += sub.pool;
   }
-  return { billed, pool };
+  return total;
 }
 
 function chatMenu(e: ChatEstimate, latest: boolean): string[] {
@@ -58,14 +64,14 @@ function chatMenu(e: ChatEstimate, latest: boolean): string[] {
   const shown = active.slice(-MAX_TURNS_SHOWN);
   const earlier = active.slice(0, active.length - shown.length);
   if (earlier.length) {
-    const own = earlier.filter((t) => !t.inherited).reduce((a, t) => a + t.costUsd, 0);
-    lines.push(`--${earlier.length} earlier turns   ${usd(own)} | color=gray`);
+    const { billed, pool } = splitCost(earlier);
+    lines.push(`--${earlier.length} earlier turns   ${usd(billed + pool)} | color=gray`);
   }
   for (const t of shown) {
     const model = `${t.model}${t.included ? ' · pool' : ''}${t.knownPrice ? '' : ' · no price'}`;
     const calls = `${t.calls.length} call${t.calls.length === 1 ? '' : 's'}`;
-    const shared = t.inherited ? ' (shared)' : '';
-    lines.push(`--Turn ${t.index} · ${clean(model)} · ${calls}   ${usd(t.costUsd)}${shared}${t.inherited ? ' | color=gray' : ''}`);
+    const shared = t.inherited ? ' (shared) | color=gray' : '';
+    lines.push(`--Turn ${t.index} · ${clean(model)} · ${calls}   ${usd(t.costUsd)}${shared}`);
   }
   for (const s of e.subagents) {
     lines.push(`--Subagent: ${clean(s.chat.name)}   ${costLine(s)} | length=${NAME_LENGTH + 24}`);
@@ -80,27 +86,20 @@ function menuTitle(e: ChatEstimate): string {
   return `${usd(e.includedUsd)} pool`;
 }
 
-function calibrationLine(c: Calibration | undefined): string {
-  if (!c) return 'Not calibrated';
-  const models = Object.entries(c.factors)
-    .map(([k, f]) => `${k} ×${f.factor.toFixed(2)}`)
-    .join(', ');
-  return `Calibrated ${new Date(c.importedAt).toLocaleDateString()}: ${models}`;
-}
-
-function render(db: Db): string[] {
-  const cfg = readConfig();
-  const calibration = readCalibration();
-  const meter = new Meter(optionsFromConfig(cfg, calibration));
-  const estimates = listChats(db, { limit: cfg.recentChats ?? 15 })
-    .flatMap((c) => meter.estimate(db, c) ?? [])
-    .filter((e) => e.turns.length > 0);
-
+function render({ db, cfg, calibration, meter }: Context): string[] {
+  const limit = cfg.recentChats ?? DEFAULT_RECENT_CHATS;
   const todayStart = new Date().setHours(0, 0, 0, 0);
-  const today = listChats(db, { limit: 500, since: todayStart })
-    .flatMap((c) => meter.estimate(db, c) ?? [])
-    .map((e) => sumSince(e, todayStart))
-    .reduce((a, b) => ({ billed: a.billed + b.billed, pool: a.pool + b.pool }), { billed: 0, pool: 0 });
+  const todaysChats = listChats(db, { limit: MAX_CHATS_TODAY, since: todayStart });
+  const recentChats = todaysChats.length >= limit ? todaysChats.slice(0, limit) : listChats(db, { limit });
+  const estimates = recentChats.flatMap((c) => meter.estimate(db, c) ?? []).filter((e) => e.turns.length > 0);
+  const today = { billed: 0, pool: 0 };
+  for (const c of todaysChats) {
+    const e = meter.estimate(db, c);
+    if (!e) continue;
+    const sum = sumSince(e, todayStart);
+    today.billed += sum.billed;
+    today.pool += sum.pool;
+  }
 
   const latest = estimates[0];
   const lines = [`${latest ? menuTitle(latest) : '—'} | sfimage=creditcard`, '---'];
@@ -119,47 +118,45 @@ function render(db: Db): string[] {
 }
 
 function osascript(script: string): string {
-  return execFileSync('osascript', ['-e', script], { encoding: 'utf8' }).trim();
+  return execFileSync('osascript', ['-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function notify(message: string): void {
   osascript(`display notification ${JSON.stringify(message)} with title "Cursor Cost Meter"`);
 }
 
-function showDetails(db: Db, id: string): void {
+function showDetails({ db, calibration, meter }: Context, id: string): void {
   const summary = getChatSummary(db, id);
   if (!summary) throw new Error(`No chat ${id}`);
-  const calibration = readCalibration();
-  const estimate = new Meter(optionsFromConfig(readConfig(), calibration)).estimate(db, summary);
+  const estimate = meter.estimate(db, summary);
   if (!estimate) throw new Error(`No data for chat ${id}`);
   const dir = path.join(SHARED_DIR, 'details');
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${id}.html`);
-  fs.writeFileSync(
-    file,
-    breakdownHtml(estimate, [
-      calibrationLine(calibration),
-      'Estimated from local chat records: model calls per agent step, context interpolated between stored snapshots, provider cache reuse within the cache lifetime, output from stored text. Included-pool models show pool consumption, not money.',
-    ]),
-  );
+  fs.writeFileSync(file, breakdownHtml(estimate, [calibrationLine(calibration), ESTIMATE_METHOD_NOTE]));
   execFileSync('open', [file]);
 }
 
-function importDialog(db: Db): void {
-  let file: string;
+function chooseCsv(): string | undefined {
   try {
-    file = osascript('POSIX path of (choose file with prompt "Usage CSV exported from the Cursor dashboard" of type {"csv", "public.comma-separated-values-text"})');
-  } catch {
-    return;
+    return osascript('POSIX path of (choose file with prompt "Usage CSV exported from the usage dashboard" of type {"csv", "public.comma-separated-values-text"})');
+  } catch (err) {
+    // osascript reports "User canceled. (-128)" when the dialog is dismissed.
+    if (String((err as { stderr?: unknown }).stderr ?? '').includes('-128')) return undefined;
+    throw err;
   }
-  const { parsed, calibration } = importUsageCsv(db, fs.readFileSync(file, 'utf8'), optionsFromConfig(readConfig(), undefined));
-  const entries = Object.entries(calibration.factors);
-  if (!entries.length) {
+}
+
+function importDialog({ db, cfg }: Context): void {
+  const file = chooseCsv();
+  if (!file) return;
+  const { parsed, calibration } = importUsageCsv(db, fs.readFileSync(file, 'utf8'), optionsFromConfig(cfg, undefined));
+  if (!Object.keys(calibration.factors).length) {
     notify(`No model had two matched turns (${calibration.rowsMatched} of ${parsed.rows.length} rows matched). Columns: ${parsed.columns.date}, ${parsed.columns.model}, ${parsed.columns.cost ?? 'no cost column'}.`);
     return;
   }
   writeCalibration(calibration);
-  notify(`Calibrated: ${entries.map(([k, f]) => `${k} ×${f.factor.toFixed(2)}`).join(', ')}`);
+  notify(`Calibrated: ${factorSummary(calibration)}`);
 }
 
 function install(): void {
@@ -196,14 +193,17 @@ function install(): void {
 function main(): void {
   const args = process.argv.slice(2);
   if (args[0] === '--install') return install();
-  if (args[0] === '--reset-calibration') return writeCalibration(undefined);
+  if (args[0] === '--reset-calibration') return clearCalibration();
 
   let db: Db | undefined;
   try {
-    db = openDb(readConfig().databasePath ?? defaultDatabasePath());
-    if (args[0] === '--details') return showDetails(db, args[1]);
-    if (args[0] === '--import-dialog') return importDialog(db);
-    console.log(render(db).join('\n'));
+    const cfg = readConfig();
+    const calibration = readCalibration();
+    db = openDb(databasePath(cfg));
+    const ctx: Context = { db, cfg, calibration, meter: new Meter(optionsFromConfig(cfg, calibration)) };
+    if (args[0] === '--details') return showDetails(ctx, args[1]);
+    if (args[0] === '--import-dialog') return importDialog(ctx);
+    console.log(render(ctx).join('\n'));
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (args.length) notify(message);

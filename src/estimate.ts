@@ -255,8 +255,7 @@ export function estimateChat(
   });
 
   const own = turns.filter((t) => !t.inherited);
-  const ownBilled = own.filter((t) => !t.included).reduce((a, t) => a + t.costUsd, 0);
-  const ownIncluded = own.filter((t) => t.included).reduce((a, t) => a + t.costUsd, 0);
+  const { billed: ownBilled, pool: ownIncluded } = splitCost(own);
   for (const s of subagents) for (const m of s.unknownModels) unknown.add(m);
   return {
     chat: record.summary,
@@ -271,4 +270,15 @@ export function estimateChat(
     unknownModels: [...unknown],
     estimatedAt: Date.now(),
   };
+}
+
+export function splitCost(turns: TurnEstimate[]): { billed: number; pool: number } {
+  let billed = 0;
+  let pool = 0;
+  for (const t of turns) {
+    if (t.inherited) continue;
+    if (t.included) pool += t.costUsd;
+    else billed += t.costUsd;
+  }
+  return { billed, pool };
 }

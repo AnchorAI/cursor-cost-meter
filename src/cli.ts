@@ -1,8 +1,8 @@
 import * as fs from 'node:fs';
-import { defaultDatabasePath, openDb } from './db';
+import { openDb } from './db';
 import { breakdownMarkdown, costLine, usd } from './format';
 import { Meter } from './meter';
-import { importUsageCsv, optionsFromConfig, readConfig, writeCalibration } from './shared';
+import { databasePath, importUsageCsv, optionsFromConfig, readCalibration, readConfig, writeCalibration } from './shared';
 import { getChatSummary, listChats } from './store';
 
 function arg(name: string): string | undefined {
@@ -12,8 +12,9 @@ function arg(name: string): string | undefined {
 
 function main(): void {
   const cfg = readConfig();
-  const db = openDb(arg('db') ?? cfg.databasePath ?? defaultDatabasePath());
-  const options = optionsFromConfig(cfg);
+  if (process.argv.includes('--team')) cfg.teamTokenRate = true;
+  const db = openDb(arg('db') ?? databasePath(cfg));
+  const options = optionsFromConfig(cfg, readCalibration());
   const meter = new Meter(options);
   try {
     const chatId = arg('chat');
@@ -32,7 +33,7 @@ function main(): void {
         console.log('Saved; the extension and the menu bar now use these factors.');
       }
     } else {
-      const limit = Number(arg('limit') ?? 15);
+      const limit = Number(arg('limit') ?? cfg.recentChats ?? 15);
       let billed = 0;
       let pool = 0;
       for (const c of listChats(db, { limit })) {

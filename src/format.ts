@@ -1,4 +1,5 @@
-import { ChatEstimate } from './estimate';
+import { Calibration } from './calibration';
+import { ChatEstimate, TurnEstimate } from './estimate';
 
 export function usd(v: number): string {
   if (v > 0 && v < 0.01) return '<$0.01';
@@ -24,29 +25,75 @@ function time(ms?: number): string {
   return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+export const ESTIMATE_METHOD_NOTE =
+  'How this is estimated: each agent step is one model call. Context size is interpolated between the snapshots Cursor stores at each of your messages and for the chat. ' +
+  'Context the provider cached on the previous call (same model, within the cache lifetime) is priced as a cache read, the rest as input or cache write. ' +
+  'Output is estimated from stored text, reasoning, and tool arguments. Included-pool models (Grok, Composer) show pool consumption, not money.';
+
+export function factorSummary(c: Calibration): string {
+  return Object.entries(c.factors)
+    .map(([k, f]) => `${k} ×${f.factor.toFixed(2)}`)
+    .join(', ');
+}
+
+export function calibrationLine(c: Calibration | undefined, uncalibrated = 'Not calibrated'): string {
+  if (!c) return uncalibrated;
+  return `Calibrated ${new Date(c.importedAt).toLocaleDateString()}: ${factorSummary(c)}`;
+}
+
+const HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+
 function escapeHtml(s: string): string {
-  return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+  return s.replace(/[&<>"]/g, (c) => HTML_ESCAPES[c]);
+}
+
+const TURN_HEADERS = ['Turn', 'Time', 'Model', 'Calls', 'Context', 'Cached in', 'Fresh in', 'Out', 'Cost'];
+
+function turnCells(t: TurnEstimate): string[] {
+  return [
+    String(t.index),
+    time(t.startMs),
+    `${t.model}${t.fast ? ' fast' : ''}${t.knownPrice ? '' : ' (no price)'}${t.included ? ' · pool' : ''}`,
+    String(t.calls.length),
+    `${tokens(t.startContext)} → ${tokens(t.endContext)}${t.compacted ? ' (compacted)' : ''}`,
+    tokens(t.cachedTokens),
+    tokens(t.freshTokens),
+    tokens(t.outputTokens),
+    `${usd(t.costUsd)}${t.factor !== 1 ? ` (×${t.factor.toFixed(2)})` : ''}${t.inherited ? ' (shared)' : ''}`,
+  ];
+}
+
+function sectionTitle(e: ChatEstimate, depth: number): string {
+  if (depth === 0) return e.chat.name;
+  return `Subagent: ${e.chat.name}${e.chat.subagentType ? ` (${e.chat.subagentType})` : ''}`;
+}
+
+function summarySentence(e: ChatEstimate, bold: (s: string) => string): string {
+  return `Billed estimate ${bold(usd(e.billedUsd))}, included-pool estimate ${bold(usd(e.includedUsd))}, ${e.modelCalls} model calls.`;
+}
+
+function sharedNote(e: ChatEstimate): string | undefined {
+  if (e.inheritedUsd <= 0) return undefined;
+  return `Turns marked "shared" (${usd(e.inheritedUsd)}) were copied from the chat this one was forked from and are counted there.`;
+}
+
+function unknownModelsNote(e: ChatEstimate): string | undefined {
+  if (!e.unknownModels.length) return undefined;
+  return `No price for ${e.unknownModels.join(', ')}; priced with a fallback. Add them under priceOverrides.`;
 }
 
 function breakdownSection(e: ChatEstimate, depth: number): string {
-  const title = depth === 0 ? e.chat.name : `Subagent: ${e.chat.name}${e.chat.subagentType ? ` (${e.chat.subagentType})` : ''}`;
-  const rows = e.turns
-    .map((t) => {
-      const model = `${t.model}${t.fast ? ' fast' : ''}${t.knownPrice ? '' : ' (no price)'}${t.included ? ' · pool' : ''}`;
-      const ctx = `${tokens(t.startContext)} → ${tokens(t.endContext)}${t.compacted ? ' (compacted)' : ''}`;
-      const cost = `${usd(t.costUsd)}${t.factor !== 1 ? ` (×${t.factor.toFixed(2)})` : ''}${t.inherited ? ' (shared)' : ''}`;
-      return `<tr class="${t.inherited ? 'shared' : ''}"><td>${t.index}</td><td>${time(t.startMs)}</td><td>${escapeHtml(model)}</td><td>${t.calls.length}</td><td>${ctx}</td><td>${tokens(t.cachedTokens)}</td><td>${tokens(t.freshTokens)}</td><td>${tokens(t.outputTokens)}</td><td>${cost}</td></tr>`;
-    })
-    .join('\n');
+  const h = depth === 0 ? 'h1' : 'h2';
+  const row = (t: TurnEstimate) =>
+    `<tr class="${t.inherited ? 'shared' : ''}">${turnCells(t).map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`;
+  const note = sharedNote(e);
   return [
-    `<h${depth === 0 ? 1 : 2}>${escapeHtml(title)}</h${depth === 0 ? 1 : 2}>`,
-    `<p>Billed estimate <b>${usd(e.billedUsd)}</b>, included-pool estimate <b>${usd(e.includedUsd)}</b>, ${e.modelCalls} model calls.</p>`,
+    `<${h}>${escapeHtml(sectionTitle(e, depth))}</${h}>`,
+    `<p>${summarySentence(e, (s) => `<b>${escapeHtml(s)}</b>`)}</p>`,
     e.turns.length
-      ? `<table><thead><tr><th>Turn</th><th>Time</th><th>Model</th><th>Calls</th><th>Context</th><th>Cached in</th><th>Fresh in</th><th>Out</th><th>Cost</th></tr></thead><tbody>${rows}</tbody></table>`
+      ? `<table><thead><tr>${TURN_HEADERS.map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>${e.turns.map(row).join('\n')}</tbody></table>`
       : '',
-    e.inheritedUsd > 0
-      ? `<p class="note">Shared turns (${usd(e.inheritedUsd)}) were copied from the chat this one was forked from and are counted there.</p>`
-      : '',
+    note ? `<p class="note">${escapeHtml(note)}</p>` : '',
     ...e.subagents.map((s) => breakdownSection(s, depth + 1)),
   ].join('\n');
 }
@@ -62,38 +109,21 @@ tr.shared{color:#999}.note{color:#666}
 @media (prefers-color-scheme:dark){body{background:#1e1e1e;color:#ddd}th,td{border-color:#444}}
 </style></head><body>
 ${breakdownSection(e, 0)}
-${notes.map((n) => `<p class="note">${escapeHtml(n)}</p>`).join('\n')}
+${[unknownModelsNote(e), ...notes].flatMap((n) => (n ? [`<p class="note">${escapeHtml(n)}</p>`] : [])).join('\n')}
 </body></html>`;
 }
 
 export function breakdownMarkdown(e: ChatEstimate, depth = 0): string {
-  const lines: string[] = [];
-  const h = depth === 0 ? '##' : '###';
-  const title = depth === 0 ? e.chat.name : `Subagent: ${e.chat.name}${e.chat.subagentType ? ` (${e.chat.subagentType})` : ''}`;
-  lines.push(`${h} ${title}`, '');
-  lines.push(
-    `Billed estimate **${usd(e.billedUsd)}**, included-pool estimate **${usd(e.includedUsd)}**, ${e.modelCalls} model calls.`,
-    '',
-  );
+  const lines = [`${depth === 0 ? '##' : '###'} ${sectionTitle(e, depth)}`, '', summarySentence(e, (s) => `**${s}**`), ''];
   if (e.turns.length) {
-    lines.push('| Turn | Time | Model | Calls | Context | Cached in | Fresh in | Out | Cost |');
-    lines.push('|---:|---|---|---:|---:|---:|---:|---:|---:|');
-    for (const t of e.turns) {
-      const model = `${t.model}${t.fast ? ' fast' : ''}${t.knownPrice ? '' : ' (no price)'}${t.included ? ' · pool' : ''}`;
-      const ctx = `${tokens(t.startContext)}→${tokens(t.endContext)}${t.compacted ? ' (compacted)' : ''}`;
-      const cost = `${usd(t.costUsd)}${t.factor !== 1 ? ` (×${t.factor.toFixed(2)})` : ''}${t.inherited ? ' (shared)' : ''}`;
-      lines.push(
-        `| ${t.index} | ${time(t.startMs)} | ${model} | ${t.calls.length} | ${ctx} | ${tokens(t.cachedTokens)} | ${tokens(t.freshTokens)} | ${tokens(t.outputTokens)} | ${cost} |`,
-      );
-    }
+    lines.push(`| ${TURN_HEADERS.join(' | ')} |`, '|---:|---|---|---:|---:|---:|---:|---:|---:|');
+    for (const t of e.turns) lines.push(`| ${turnCells(t).join(' | ')} |`);
     lines.push('');
   }
-  if (e.inheritedUsd > 0) {
-    lines.push(`Turns marked "shared" (${usd(e.inheritedUsd)}) were copied from the chat this one was forked from and are counted there.`, '');
-  }
+  const shared = sharedNote(e);
+  if (shared) lines.push(shared, '');
   for (const s of e.subagents) lines.push(breakdownMarkdown(s, depth + 1));
-  if (depth === 0 && e.unknownModels.length) {
-    lines.push(`No price for ${e.unknownModels.join(', ')}; priced with a fallback. Add them under \`cursorCostMeter.priceOverrides\`.`, '');
-  }
+  const unknown = depth === 0 ? unknownModelsNote(e) : undefined;
+  if (unknown) lines.push(unknown, '');
   return lines.join('\n');
 }

@@ -1,37 +1,54 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { Calibration, factorMap } from './calibration';
-import { defaultDatabasePath, openDb } from './db';
+import { Calibration } from './calibration';
+import { openDb } from './db';
 import { ChatEstimate, EstimateOptions, TurnEstimate } from './estimate';
-import { breakdownMarkdown, costLine, tokens, usd } from './format';
+import { breakdownMarkdown, calibrationLine, costLine, ESTIMATE_METHOD_NOTE, tokens, usd } from './format';
 import { Meter } from './meter';
 import { Price } from './pricing';
-import { importUsageCsv, readCalibration, writeCalibration } from './shared';
+import {
+  clearCalibration,
+  databasePath,
+  ImportResult,
+  importUsageCsv,
+  optionsFromConfig,
+  readCalibration,
+  SharedConfig,
+  writeCalibration,
+} from './shared';
 import { ChatSummary, listChats } from './store';
 
-const LEGACY_CALIBRATION_KEY = 'cursorCostMeter.calibration';
 const DETAILS_SCHEME = 'cursor-cost-meter';
 const EMPTY_WINDOW_ID = 'empty-window';
+const UNCALIBRATED_NOTE =
+  'Not calibrated. Run **Cost Meter: Import Usage CSV for Calibration** to correct estimates with your real usage.';
 
 export function activate(context: vscode.ExtensionContext): void {
-  context.subscriptions.push(new Controller(context));
+  context.subscriptions.push(new Controller());
 }
 
 export function deactivate(): void {}
 
 function config() {
   const c = vscode.workspace.getConfiguration('cursorCostMeter');
+  const shared: SharedConfig = {
+    cacheTtlMinutes: c.get<number>('cacheTtlMinutes', 5),
+    charsPerToken: c.get<number>('charsPerToken', 4),
+    teamTokenRate: c.get<boolean>('teamTokenRate', false),
+    priceOverrides: c.get<Record<string, Partial<Price>>>('priceOverrides', {}),
+    databasePath: c.get<string>('databasePath', ''),
+  };
   return {
+    ...shared,
     pollMs: Math.max(1, c.get<number>('pollIntervalSeconds', 5)) * 1000,
     scope: c.get<'window' | 'all'>('scope', 'window'),
     recentChats: Math.max(1, c.get<number>('recentChats', 25)),
-    cacheTtlMs: Math.max(0, c.get<number>('cacheTtlMinutes', 5)) * 60_000,
-    charsPerToken: Math.max(1, c.get<number>('charsPerToken', 4)),
-    teamTokenRate: c.get<boolean>('teamTokenRate', false),
-    priceOverrides: c.get<Record<string, Partial<Price>>>('priceOverrides', {}),
-    databasePath: c.get<string>('databasePath', '') || defaultDatabasePath(),
   };
+}
+
+function options(calibration: Calibration | undefined): EstimateOptions {
+  return optionsFromConfig(config(), calibration);
 }
 
 function samePath(a: string, b: string): boolean {
@@ -65,13 +82,8 @@ class Controller implements vscode.Disposable {
   private timer: NodeJS.Timeout | undefined;
   private busy = false;
 
-  constructor(private readonly context: vscode.ExtensionContext) {
-    const legacy = context.globalState.get<Calibration>(LEGACY_CALIBRATION_KEY);
-    if (legacy) {
-      if (!readCalibration()) writeCalibration(legacy);
-      void context.globalState.update(LEGACY_CALIBRATION_KEY, undefined);
-    }
-    this.meter = new Meter(this.options());
+  constructor() {
+    this.meter = new Meter(options(undefined));
     this.status = vscode.window.createStatusBarItem('cursorCostMeter.status', vscode.StatusBarAlignment.Right, 100);
     this.status.name = 'Chat Cost';
     this.status.command = 'cursorCostMeter.showDetails';
@@ -89,7 +101,6 @@ class Controller implements vscode.Disposable {
       vscode.commands.registerCommand('cursorCostMeter.resetCalibration', () => this.resetCalibration()),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (!e.affectsConfiguration('cursorCostMeter')) return;
-        this.meter.setOptions(this.options());
         this.schedule();
         this.refresh();
       }),
@@ -105,21 +116,6 @@ class Controller implements vscode.Disposable {
     this.disposables.forEach((d) => d.dispose());
   }
 
-  private calibration(): Calibration | undefined {
-    return readCalibration();
-  }
-
-  private options(factors = factorMap(this.calibration())): EstimateOptions {
-    const c = config();
-    return {
-      cacheTtlMs: c.cacheTtlMs,
-      charsPerToken: c.charsPerToken,
-      teamTokenRate: c.teamTokenRate,
-      priceOverrides: c.priceOverrides,
-      factors,
-    };
-  }
-
   private schedule(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = setInterval(() => {
@@ -127,18 +123,15 @@ class Controller implements vscode.Disposable {
     }, config().pollMs);
   }
 
-  // The menu bar can import a calibration too, so options are rebuilt from the shared file on every refresh.
-  private syncCalibration(): void {
-    this.meter.setOptions(this.options());
-  }
-
   private refresh(): void {
     if (this.busy) return;
     this.busy = true;
     const c = config();
     try {
-      this.syncCalibration();
-      const db = openDb(c.databasePath);
+      // The menu bar and CLI can import a calibration too, so it is re-read from the shared file each time.
+      const calibration = readCalibration();
+      this.meter.setOptions(optionsFromConfig(c, calibration));
+      const db = openDb(databasePath(c));
       try {
         const fetchLimit = c.scope === 'window' ? c.recentChats * 4 : c.recentChats;
         const chats = listChats(db, { limit: fetchLimit })
@@ -148,7 +141,7 @@ class Controller implements vscode.Disposable {
       } finally {
         db.close();
       }
-      this.render();
+      this.render(calibration);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.output.appendLine(`[${new Date().toISOString()}] ${message}`);
@@ -159,9 +152,9 @@ class Controller implements vscode.Disposable {
     }
   }
 
-  private render(): void {
+  private render(calibration: Calibration | undefined): void {
     const current = this.estimates[0];
-    this.details.update(this.estimates, this.calibration());
+    this.details.update(this.estimates, calibration);
     this.tree.update(this.estimates);
     if (!current) {
       this.status.text = '$(credit-card) no chat';
@@ -169,7 +162,7 @@ class Controller implements vscode.Disposable {
       return;
     }
     this.status.text = `$(credit-card) ${costLine(current)}`;
-    this.status.tooltip = statusTooltip(current, this.calibration());
+    this.status.tooltip = statusTooltip(current, calibration);
   }
 
   private async showDetails(arg?: string | ChatNode): Promise<void> {
@@ -192,27 +185,27 @@ class Controller implements vscode.Disposable {
     if (!picked?.[0]) return;
     try {
       const text = await fs.readFile(picked[0].fsPath, 'utf8');
-      const db = openDb(config().databasePath);
-      let imported: ReturnType<typeof importUsageCsv>;
+      const db = openDb(databasePath(config()));
+      let imported: ImportResult;
       try {
-        imported = importUsageCsv(db, text, this.options({}));
+        imported = importUsageCsv(db, text, options(undefined));
       } finally {
         db.close();
       }
-      const { parsed, calibration: result } = imported;
-      const entries = Object.entries(result.factors);
+      const { parsed, calibration } = imported;
+      const entries = Object.entries(calibration.factors);
       if (!entries.length) {
         vscode.window.showWarningMessage(
-          `No model had at least two matched turns (${result.rowsMatched} of ${parsed.rows.length} rows matched a local turn). ` +
+          `No model had at least two matched turns (${calibration.rowsMatched} of ${parsed.rows.length} rows matched a local turn). ` +
             `Columns used: date "${parsed.columns.date}", model "${parsed.columns.model}", cost "${parsed.columns.cost ?? 'none'}".`,
         );
         return;
       }
-      writeCalibration(result);
+      writeCalibration(calibration);
       this.refresh();
       const summary = entries.map(([k, f]) => `${k} ×${f.factor.toFixed(2)} (${f.samples} turns, by ${f.basis})`).join('; ');
       vscode.window.showInformationMessage(
-        `Calibrated from ${result.rowsMatched} matched rows (${result.rowsUnmatched} had no local turn): ${summary}`,
+        `Calibrated from ${calibration.rowsMatched} matched rows (${calibration.rowsUnmatched} had no local turn): ${summary}`,
       );
     } catch (err) {
       vscode.window.showErrorMessage(`CSV import failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -220,18 +213,10 @@ class Controller implements vscode.Disposable {
   }
 
   private async resetCalibration(): Promise<void> {
-    writeCalibration(undefined);
+    clearCalibration();
     this.refresh();
     vscode.window.showInformationMessage('Cost meter calibration cleared.');
   }
-}
-
-function calibrationNote(c: Calibration | undefined): string {
-  if (!c) return 'Not calibrated. Run **Cost Meter: Import Usage CSV for Calibration** to correct estimates with your real usage.';
-  const models = Object.entries(c.factors)
-    .map(([k, f]) => `${k} ×${f.factor.toFixed(2)}`)
-    .join(', ');
-  return `Calibrated ${new Date(c.importedAt).toLocaleDateString()}: ${models}.`;
 }
 
 function statusTooltip(e: ChatEstimate, c: Calibration | undefined): vscode.MarkdownString {
@@ -249,7 +234,7 @@ function statusTooltip(e: ChatEstimate, c: Calibration | undefined): vscode.Mark
   if (e.subagents.length) {
     md.appendMarkdown(`Subagents: ${e.subagents.map((s) => `${s.chat.name} ${usd(s.billedUsd + s.includedUsd)}`).join(', ')}\n\n`);
   }
-  md.appendMarkdown(`${calibrationNote(c)}\n\nEstimate from local chat records, not your bill. Click for details.`);
+  md.appendMarkdown(`${calibrationLine(c, UNCALIBRATED_NOTE)}\n\nEstimate from local chat records, not your bill. Click for details.`);
   return md;
 }
 
@@ -278,11 +263,9 @@ class DetailsProvider implements vscode.TextDocumentContentProvider {
     return [
       breakdownMarkdown(e),
       '---',
-      calibrationNote(this.calibration),
+      calibrationLine(this.calibration, UNCALIBRATED_NOTE),
       '',
-      'How this is estimated: each agent step is one model call. Context size is interpolated between the snapshots Cursor stores at each of your messages and for the chat. ' +
-        'Context the provider cached on the previous call (same model, within the cache lifetime) is priced as a cache read, the rest as input or cache write. ' +
-        'Output is estimated from stored text, reasoning, and tool arguments. Included-pool models (Grok, Composer) show pool consumption, not money.',
+      ESTIMATE_METHOD_NOTE,
     ].join('\n');
   }
 }
