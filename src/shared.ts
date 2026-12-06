@@ -1,7 +1,18 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { Calibration, calibrate, factorMap, flattenTurns, ParsedUsage, parseUsageCsv } from './calibration';
+import {
+  CacheTtl,
+  Calibration,
+  calibrate,
+  factorMap,
+  fitError,
+  flattenTurns,
+  learnCacheTtls,
+  ParsedUsage,
+  parseUsageCsv,
+  ttlMap,
+} from './calibration';
 import { Db, defaultDatabasePath } from './db';
 import { DEFAULT_OPTIONS, EstimateOptions } from './estimate';
 import { Meter } from './meter';
@@ -59,6 +70,7 @@ export function clearCalibration(): void {
 export function optionsFromConfig(cfg: SharedConfig, calibration: Calibration | undefined): EstimateOptions {
   return {
     cacheTtlMs: cfg.cacheTtlMinutes === undefined ? DEFAULT_OPTIONS.cacheTtlMs : Math.max(0, cfg.cacheTtlMinutes) * 60_000,
+    cacheTtlByModel: ttlMap(calibration?.cacheTtls),
     charsPerToken: Math.max(1, cfg.charsPerToken ?? DEFAULT_OPTIONS.charsPerToken),
     teamTokenRate: cfg.teamTokenRate ?? DEFAULT_OPTIONS.teamTokenRate,
     priceOverrides: cfg.priceOverrides ?? DEFAULT_OPTIONS.priceOverrides,
@@ -71,12 +83,33 @@ export interface ImportResult {
   calibration: Calibration;
 }
 
-// Calibration compares raw estimates with the bill, so it uses its own uncalibrated meter.
+// Calibration compares raw estimates with the bill, so it uses its own uncalibrated meters. Cache
+// lifetimes are learned first (idle gaps don't depend on them) and kept only for models where they
+// make the estimates track the bill more closely; the factors are then fitted with them applied.
 export function importUsageCsv(db: Db, csvText: string, options: EstimateOptions): ImportResult {
   const parsed = parseUsageCsv(csvText);
   if (!parsed.rows.length) throw new Error(`No usable rows. Columns found: ${JSON.stringify(parsed.columns)}`);
-  const since = parsed.rows.reduce((m, r) => Math.min(m, r.ts), Infinity) - DAY_MS;
-  const meter = new Meter({ ...options, factors: {} });
-  const estimates = listChats(db, { limit: 5000, since }).flatMap((c) => meter.estimate(db, c) ?? []);
-  return { parsed, calibration: calibrate(parsed.rows, flattenTurns(estimates), options.priceOverrides) };
+  const { rows } = parsed;
+  const overrides = options.priceOverrides;
+  const since = rows.reduce((m, r) => Math.min(m, r.ts), Infinity) - DAY_MS;
+  const chats = listChats(db, { limit: 5000, since });
+  const turnsWith = (cacheTtls: Record<string, CacheTtl>) => {
+    const meter = new Meter({ ...options, factors: {}, cacheTtlByModel: ttlMap(cacheTtls) });
+    return flattenTurns(chats.flatMap((c) => meter.estimate(db, c) ?? []));
+  };
+
+  const defaultTurns = turnsWith({});
+  const learned = learnCacheTtls(rows, defaultTurns, overrides);
+  if (!Object.keys(learned).length) return { parsed, calibration: calibrate(rows, defaultTurns, overrides) };
+  const learnedTurns = turnsWith(learned);
+  const cacheTtls: Record<string, CacheTtl> = {};
+  for (const [key, ttl] of Object.entries(learned)) {
+    const before = fitError(rows, defaultTurns, key, overrides);
+    const after = fitError(rows, learnedTurns, key, overrides);
+    if (before !== undefined && after !== undefined && after < before) cacheTtls[key] = ttl;
+  }
+  const keptCount = Object.keys(cacheTtls).length;
+  const turns =
+    keptCount === 0 ? defaultTurns : keptCount === Object.keys(learned).length ? learnedTurns : turnsWith(cacheTtls);
+  return { parsed, calibration: calibrate(rows, turns, overrides, cacheTtls) };
 }

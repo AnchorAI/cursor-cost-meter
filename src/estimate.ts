@@ -3,6 +3,8 @@ import { ChatRecord, ChatSummary, Message } from './store';
 
 export interface EstimateOptions {
   cacheTtlMs: number;
+  // Learned per price key by calibration; takes precedence over cacheTtlMs.
+  cacheTtlByModel: Record<string, number>;
   charsPerToken: number;
   teamTokenRate: boolean;
   priceOverrides: Record<string, Partial<Price>>;
@@ -11,6 +13,7 @@ export interface EstimateOptions {
 
 export const DEFAULT_OPTIONS: EstimateOptions = {
   cacheTtlMs: 5 * 60 * 1000,
+  cacheTtlByModel: {},
   charsPerToken: 4,
   teamTokenRate: false,
   priceOverrides: {},
@@ -38,6 +41,8 @@ export interface TurnEstimate {
   fast: boolean;
   startMs?: number;
   endMs?: number;
+  // Time between the previous call and this turn's first call, when both used the same model.
+  idleMs?: number;
   startContext: number;
   endContext: number;
   compacted: boolean;
@@ -206,12 +211,14 @@ export function estimateChat(
     const compacted = endContext < startContext;
     if (compacted) endContext = startContext;
 
+    const ttl = opts.cacheTtlByModel[match.key] ?? opts.cacheTtlMs;
+    let idleMs: number | undefined;
     const calls: CallEstimate[] = segments.map((seg, j) => {
       const { startMs, endMs } = timeBounds(seg);
       const ctx = Math.round(startContext + ((endContext - startContext) * j) / segments.length);
-      const withinTtl =
-        prev?.endMs === undefined || startMs === undefined ? true : startMs - prev.endMs <= opts.cacheTtlMs;
-      const cached = prev && prev.key === match.key && withinTtl ? Math.min(prev.ctx, ctx) : 0;
+      const gap = prev?.endMs === undefined || startMs === undefined ? undefined : startMs - prev.endMs;
+      if (j === 0 && prev?.key === match.key) idleMs = gap;
+      const cached = prev && prev.key === match.key && (gap === undefined || gap <= ttl) ? Math.min(prev.ctx, ctx) : 0;
       const fresh = ctx - cached;
       const out = outs[j];
       const longContext =
@@ -241,6 +248,7 @@ export function estimateChat(
       fast,
       startMs: t.user?.startedAtMs ?? bounds.startMs,
       endMs: bounds.endMs,
+      idleMs,
       startContext: Math.round(startContext),
       endContext: Math.round(endContext),
       compacted,

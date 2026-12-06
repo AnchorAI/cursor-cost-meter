@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { calibrate, parseCsv, parseNumber, parseUsageCsv } from '../src/calibration';
+import { calibrate, learnCacheTtls, parseCsv, parseNumber, parseUsageCsv } from '../src/calibration';
 import { TurnEstimate } from '../src/estimate';
 
 test('CSV parser handles quotes, embedded commas, and CRLF', () => {
@@ -29,6 +29,10 @@ test('usage CSV columns are detected by name', () => {
   assert.equal(parsed.rows[0].costUsd, 0.31);
   assert.equal(parsed.rows[1].costUsd, undefined);
   assert.equal(parsed.rows[1].totalTokens, 42500);
+  assert.equal(parsed.columns.cacheRead, 'Cache Read');
+  assert.equal(parsed.rows[0].cacheWriteTokens, 5000);
+  assert.equal(parsed.rows[0].uncachedInputTokens, 100);
+  assert.equal(parsed.rows[0].cacheReadTokens, 60000);
 });
 
 function turn(priceKey: string, startMs: number, rawCostUsd: number, tokens = 10_000): TurnEstimate {
@@ -69,4 +73,27 @@ test('calibration compares matched dashboard rows with raw estimates per model',
   assert.equal(result.rowsUnmatched, 1);
   assert.ok(Math.abs(result.factors['claude-opus-5-5'].factor - 1.2) < 1e-9);
   assert.equal(result.factors['grok-4-7'], undefined, 'one sample is not enough');
+});
+
+test('cache lifetime is learned from which idle gaps re-wrote the context', () => {
+  const ctx = 200_000;
+  const idleMinutes = [0.5, 1, 2, 2.5, 7, 10, 30, 90];
+  const turns = idleMinutes.map((m, i) => ({
+    ...turn('claude-opus-5-5', i * 10_000_000, 0.1),
+    idleMs: m * 60_000,
+    startContext: ctx,
+  }));
+  const rows = turns.map((t, i) => {
+    const miss = idleMinutes[i] > 5;
+    return {
+      ts: t.startMs! + 1000,
+      model: 'claude-opus-5-5',
+      cacheWriteTokens: miss ? ctx : 2_000,
+      uncachedInputTokens: 10,
+      cacheReadTokens: miss ? 10_000 : ctx,
+    };
+  });
+  const ttls = learnCacheTtls(rows, turns);
+  assert.deepEqual(ttls['claude-opus-5-5'], { minutes: 6, hits: 4, misses: 4, agreement: 1 });
+  assert.deepEqual(learnCacheTtls(rows.slice(2, 6), turns), {}, 'too few hits or misses');
 });

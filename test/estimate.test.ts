@@ -94,8 +94,24 @@ test('second call reuses the cache; a long pause or model switch does not', () =
   assert.equal(second.calls[0].cachedTokens, 0, 'an hour later the cache has expired');
   assert.equal(third.calls[0].cachedTokens, 0, 'a different model has no cache');
   assert.equal(third.priceKey, 'gpt-6-2-sol');
+  assert.equal(first.idleMs, undefined);
+  assert.equal(second.idleMs, 60 * 60_000 + 1000 - 3000);
+  assert.equal(third.idleMs, undefined, 'idle time is only measured against the same model');
   assert.ok(e.billedUsd > 0);
   assert.equal(e.includedUsd, 0);
+});
+
+test('a learned per-model cache lifetime overrides the default', () => {
+  const t0 = 1_000_000;
+  const chat = record([
+    msg({ isUser: true, textChars: 40, modelName: 'claude-opus-5-5', contextTokensAtCreation: 10_000, startedAtMs: t0 }),
+    msg({ hasText: true, textChars: 400, startedAtMs: t0 + 1000 }),
+    msg({ isUser: true, textChars: 40, modelName: 'claude-opus-5-5', contextTokensAtCreation: 12_000, startedAtMs: t0 + 8 * 60_000 }),
+    msg({ hasText: true, textChars: 400, startedAtMs: t0 + 8 * 60_000 + 1000 }),
+  ]);
+  assert.equal(estimateChat(chat).turns[1].calls[0].cachedTokens, 0, 'default 5 minutes has expired after 8');
+  const learned = estimateChat(chat, { ...DEFAULT_OPTIONS, cacheTtlByModel: { 'claude-opus-5-5': 10 * 60_000 } });
+  assert.ok(learned.turns[1].calls[0].cachedTokens > 0);
 });
 
 test('included models count toward the pool, and calibration factors apply per model', () => {

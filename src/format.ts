@@ -31,8 +31,13 @@ export const ESTIMATE_METHOD_NOTE =
   'Output is estimated from stored text, reasoning, and tool arguments. Included-pool models (Grok, Composer) show pool consumption, not money.';
 
 export function factorSummary(c: Calibration): string {
-  return Object.entries(c.factors)
-    .map(([k, f]) => `${k} ×${f.factor.toFixed(2)}`)
+  const keys = new Set([...Object.keys(c.factors), ...Object.keys(c.cacheTtls ?? {})]);
+  return [...keys]
+    .map((k) => {
+      const factor = c.factors[k] ? ` ×${c.factors[k].factor.toFixed(2)}` : '';
+      const ttl = c.cacheTtls?.[k] ? ` (cache ${c.cacheTtls[k].minutes} min)` : '';
+      return `${k}${factor}${ttl}`;
+    })
     .join(', ');
 }
 

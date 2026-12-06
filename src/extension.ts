@@ -203,7 +203,12 @@ class Controller implements vscode.Disposable {
       }
       writeCalibration(calibration);
       this.refresh();
-      const summary = entries.map(([k, f]) => `${k} ×${f.factor.toFixed(2)} (${f.samples} turns, by ${f.basis})`).join('; ');
+      const summary = [
+        ...entries.map(([k, f]) => `${k} ×${f.factor.toFixed(2)} (${f.samples} turns, by ${f.basis})`),
+        ...Object.entries(calibration.cacheTtls ?? {}).map(
+          ([k, t]) => `${k} cache lifetime ${t.minutes} min (${t.hits} hits, ${t.misses} misses)`,
+        ),
+      ].join('; ');
       vscode.window.showInformationMessage(
         `Calibrated from ${calibration.rowsMatched} matched rows (${calibration.rowsUnmatched} had no local turn): ${summary}`,
       );
