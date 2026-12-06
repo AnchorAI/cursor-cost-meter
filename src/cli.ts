@@ -1,12 +1,9 @@
 import * as fs from 'node:fs';
-import { calibrate, flattenTurns, parseUsageCsv } from './calibration';
 import { defaultDatabasePath, openDb } from './db';
-import { DEFAULT_OPTIONS, EstimateOptions } from './estimate';
 import { breakdownMarkdown, costLine, usd } from './format';
 import { Meter } from './meter';
+import { importUsageCsv, optionsFromConfig, readConfig, writeCalibration } from './shared';
 import { getChatSummary, listChats } from './store';
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -14,8 +11,9 @@ function arg(name: string): string | undefined {
 }
 
 function main(): void {
-  const db = openDb(arg('db') ?? defaultDatabasePath());
-  const options: EstimateOptions = { ...DEFAULT_OPTIONS, teamTokenRate: process.argv.includes('--team') };
+  const cfg = readConfig();
+  const db = openDb(arg('db') ?? cfg.databasePath ?? defaultDatabasePath());
+  const options = optionsFromConfig(cfg);
   const meter = new Meter(options);
   try {
     const chatId = arg('chat');
@@ -26,12 +24,13 @@ function main(): void {
       const e = meter.estimate(db, summary);
       console.log(e ? breakdownMarkdown(e) : 'No data for this chat.');
     } else if (csv) {
-      const parsed = parseUsageCsv(fs.readFileSync(csv, 'utf8'));
+      const { parsed, calibration } = importUsageCsv(db, fs.readFileSync(csv, 'utf8'), options);
       console.log(`Columns: ${JSON.stringify(parsed.columns)}; ${parsed.rows.length} rows, ${parsed.skipped} skipped.`);
-      const since = parsed.rows.reduce((m, r) => Math.min(m, r.ts), Infinity) - DAY_MS;
-      const estimates = listChats(db, { limit: 2000, since }).flatMap((c) => meter.estimate(db, c) ?? []);
-      const result = calibrate(parsed.rows, flattenTurns(estimates));
-      console.log(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify(calibration, null, 2));
+      if (Object.keys(calibration.factors).length) {
+        writeCalibration(calibration);
+        console.log('Saved; the extension and the menu bar now use these factors.');
+      }
     } else {
       const limit = Number(arg('limit') ?? 15);
       let billed = 0;

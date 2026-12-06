@@ -129,7 +129,9 @@
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
     "test": "npm run compile && node --test out/test/*.test.js",
-    "estimate": "node out/src/cli.js",
+    "estimate": "node --no-warnings out/src/cli.js",
+    "menubar": "node --no-warnings out/src/menubar.js",
+    "install-menubar": "npm run compile && node --no-warnings out/src/menubar.js --install",
     "package": "npm run compile && vsce package --no-dependencies --allow-missing-repository --skip-license"
   },
   "devDependencies": {

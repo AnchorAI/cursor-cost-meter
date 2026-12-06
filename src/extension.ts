@@ -1,17 +1,17 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { Calibration, calibrate, factorMap, flattenTurns, parseUsageCsv } from './calibration';
+import { Calibration, factorMap } from './calibration';
 import { defaultDatabasePath, openDb } from './db';
 import { ChatEstimate, EstimateOptions, TurnEstimate } from './estimate';
 import { breakdownMarkdown, costLine, tokens, usd } from './format';
 import { Meter } from './meter';
 import { Price } from './pricing';
+import { importUsageCsv, readCalibration, writeCalibration } from './shared';
 import { ChatSummary, listChats } from './store';
 
-const CALIBRATION_KEY = 'cursorCostMeter.calibration';
+const LEGACY_CALIBRATION_KEY = 'cursorCostMeter.calibration';
 const DETAILS_SCHEME = 'cursor-cost-meter';
-const DAY_MS = 24 * 60 * 60 * 1000;
 const EMPTY_WINDOW_ID = 'empty-window';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -66,6 +66,11 @@ class Controller implements vscode.Disposable {
   private busy = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    const legacy = context.globalState.get<Calibration>(LEGACY_CALIBRATION_KEY);
+    if (legacy) {
+      if (!readCalibration()) writeCalibration(legacy);
+      void context.globalState.update(LEGACY_CALIBRATION_KEY, undefined);
+    }
     this.meter = new Meter(this.options());
     this.status = vscode.window.createStatusBarItem('cursorCostMeter.status', vscode.StatusBarAlignment.Right, 100);
     this.status.name = 'Chat Cost';
@@ -101,7 +106,7 @@ class Controller implements vscode.Disposable {
   }
 
   private calibration(): Calibration | undefined {
-    return this.context.globalState.get<Calibration>(CALIBRATION_KEY);
+    return readCalibration();
   }
 
   private options(factors = factorMap(this.calibration())): EstimateOptions {
@@ -122,11 +127,17 @@ class Controller implements vscode.Disposable {
     }, config().pollMs);
   }
 
+  // The menu bar can import a calibration too, so options are rebuilt from the shared file on every refresh.
+  private syncCalibration(): void {
+    this.meter.setOptions(this.options());
+  }
+
   private refresh(): void {
     if (this.busy) return;
     this.busy = true;
     const c = config();
     try {
+      this.syncCalibration();
       const db = openDb(c.databasePath);
       try {
         const fetchLimit = c.scope === 'window' ? c.recentChats * 4 : c.recentChats;
@@ -180,19 +191,15 @@ class Controller implements vscode.Disposable {
     });
     if (!picked?.[0]) return;
     try {
-      const parsed = parseUsageCsv(await fs.readFile(picked[0].fsPath, 'utf8'));
-      if (!parsed.rows.length) throw new Error(`No usable rows. Columns found: ${JSON.stringify(parsed.columns)}`);
-      const since = parsed.rows.reduce((m, r) => Math.min(m, r.ts), Infinity) - DAY_MS;
-      const raw = new Meter(this.options({}));
-      const c = config();
-      const db = openDb(c.databasePath);
-      let estimates: ChatEstimate[];
+      const text = await fs.readFile(picked[0].fsPath, 'utf8');
+      const db = openDb(config().databasePath);
+      let imported: ReturnType<typeof importUsageCsv>;
       try {
-        estimates = listChats(db, { limit: 5000, since }).flatMap((chat) => raw.estimate(db, chat) ?? []);
+        imported = importUsageCsv(db, text, this.options({}));
       } finally {
         db.close();
       }
-      const result = calibrate(parsed.rows, flattenTurns(estimates), c.priceOverrides);
+      const { parsed, calibration: result } = imported;
       const entries = Object.entries(result.factors);
       if (!entries.length) {
         vscode.window.showWarningMessage(
@@ -201,8 +208,7 @@ class Controller implements vscode.Disposable {
         );
         return;
       }
-      await this.context.globalState.update(CALIBRATION_KEY, result);
-      this.meter.setOptions(this.options());
+      writeCalibration(result);
       this.refresh();
       const summary = entries.map(([k, f]) => `${k} ×${f.factor.toFixed(2)} (${f.samples} turns, by ${f.basis})`).join('; ');
       vscode.window.showInformationMessage(
@@ -214,8 +220,7 @@ class Controller implements vscode.Disposable {
   }
 
   private async resetCalibration(): Promise<void> {
-    await this.context.globalState.update(CALIBRATION_KEY, undefined);
-    this.meter.setOptions(this.options());
+    writeCalibration(undefined);
     this.refresh();
     vscode.window.showInformationMessage('Cost meter calibration cleared.');
   }
