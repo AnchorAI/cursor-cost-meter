@@ -114,6 +114,31 @@ test('a learned per-model cache lifetime overrides the default', () => {
   assert.ok(learned.turns[1].calls[0].cachedTokens > 0);
 });
 
+test('a turn compacted to fit the context window is not priced at the old size', () => {
+  const t0 = 1_000_000;
+  const e = estimateChat(
+    record(
+      [
+        msg({ isUser: true, textChars: 40, modelName: 'grok-4.7', contextTokensAtCreation: 300_000, startedAtMs: t0 }),
+        msg({ isTool: true, toolCallId: 'toolu_1', argsChars: 40, startedAtMs: t0 + 1000, completedAtMs: t0 + 1500 }),
+        msg({ hasThinking: true, thinkingChars: 100, startedAtMs: t0 + 2000 }),
+        msg({ hasText: true, textChars: 400, startedAtMs: t0 + 2500 }),
+        msg({ isUser: true, textChars: 40, modelName: 'grok-4.7', contextTokensAtCreation: 60_000, startedAtMs: t0 + 10_000 }),
+        msg({ hasText: true, textChars: 400, startedAtMs: t0 + 11_000 }),
+      ],
+      { modelName: 'grok-4.7', modelParams: { fast: 'true', context: '256k' } },
+    ),
+  );
+  const turn = e.turns[0];
+  assert.equal(turn.fast, true);
+  assert.equal(turn.priceKey, 'grok-4-7');
+  assert.ok(turn.compacted);
+  assert.ok(turn.endContext < 70_000, 'the recorded drop in context is kept');
+  assert.equal(turn.calls[0].contextTokens, 256_000);
+  assert.ok(turn.calls[1].contextTokens < 70_000);
+  assert.ok(turn.rawCostUsd < 3, `priced near the 256k window, got ${turn.rawCostUsd}`);
+});
+
 test('included models count toward the pool, and calibration factors apply per model', () => {
   const messages = [
     msg({ isUser: true, modelName: 'grok-4.7', contextTokensAtCreation: 30_000 }),
@@ -151,6 +176,9 @@ test('price lookup normalizes ids and prefers the longest match', () => {
   assert.equal(lookupPrice('Claude Opus 5.5').key, 'claude-opus-5-5');
   assert.equal(lookupPrice('composer-2.5-fast').key, 'composer-2-5-fast');
   assert.equal(lookupPrice('grok-4.7').price.included, true);
+  assert.equal(lookupPrice('grok-4.7-fast').price.output, 12);
+  assert.equal(lookupPrice('grok-4.5-fast').price.output, 18, 'fast is its own price, not double the base');
+  assert.equal(lookupPrice('grok-4.7-500k-fast').price.input, 6);
   assert.equal(lookupPrice('mystery-model').known, false);
   assert.equal(lookupPrice('mystery-model', { 'mystery-model': { output: 1 } }).known, true);
 });

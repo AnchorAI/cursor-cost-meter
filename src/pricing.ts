@@ -17,20 +17,19 @@ export interface PriceMatch {
 
 // Dollars per million tokens, from https://cursor.com/docs/models-and-pricing (December 2026).
 // Included models draw from the plan's weekly pool; their dollar figure is pool consumption.
-const GROK: Price = {
-  input: 2,
-  cacheRead: 0.5,
-  output: 6,
-  included: true,
-  longContextThreshold: 256_000,
-  longContextMultiplier: 2,
-  fastMultiplier: 2,
-};
+// Fast and the 500k context window are separate prices, not multipliers on whatever was sent:
+// a request only costs the 500k rate when the chat's context window is set to 500k.
+const GROK: Price = { input: 2, cacheRead: 0.5, output: 6, included: true };
 
 export const BUILTIN_PRICES: Record<string, Price> = {
   'grok-4-7': GROK,
-  'grok-4-6': { ...GROK, longContextThreshold: undefined },
-  'grok-4-5': { ...GROK, longContextThreshold: undefined },
+  'grok-4-7-fast': { input: 4, cacheRead: 1, output: 12, included: true },
+  'grok-4-7-500k': { input: 4, cacheRead: 1, output: 12, included: true },
+  'grok-4-7-500k-fast': { input: 6, cacheRead: 1.5, output: 18, included: true },
+  'grok-4-6': GROK,
+  'grok-4-6-fast': { input: 4, cacheRead: 1, output: 12, included: true },
+  'grok-4-5': GROK,
+  'grok-4-5-fast': { input: 4, cacheRead: 1, output: 18, included: true },
   'composer-2-5-fast': { input: 3, cacheRead: 0.5, output: 15, included: true },
   'composer-2-5': { input: 0.5, cacheRead: 0.2, output: 2.5, included: true },
 

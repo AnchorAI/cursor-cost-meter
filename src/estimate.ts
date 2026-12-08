@@ -168,6 +168,49 @@ function splitTurns(messages: Message[]): RawTurn[] {
   return turns;
 }
 
+function contextWindowTokens(value: string | undefined): number | undefined {
+  const m = value?.trim().toLowerCase().match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return m[2] === 'm' ? n * 1_000_000 : m[2] === 'k' ? n * 1_000 : n;
+}
+
+// Fast and the 500k window are their own prices. The price key stays the base model, because
+// usage exports name the model without those options and calibration matches on it.
+function selectPrice(
+  model: string,
+  fast: boolean,
+  context: string | undefined,
+  overrides: EstimateOptions['priceOverrides'],
+): { match: ReturnType<typeof lookupPrice>; fastMultiplier: number; windowTokens: number | undefined } {
+  const base = lookupPrice(model, overrides);
+  const windowTokens = contextWindowTokens(context);
+  const candidates = [
+    windowTokens !== undefined && windowTokens >= 500_000 && fast ? `${model}-500k-fast` : undefined,
+    windowTokens !== undefined && windowTokens >= 500_000 ? `${model}-500k` : undefined,
+    fast ? `${model}-fast` : undefined,
+  ].filter((c): c is string => c !== undefined);
+  for (const candidate of candidates) {
+    const variant = lookupPrice(candidate, overrides);
+    if (variant.known && variant.key === normalizeModel(candidate)) {
+      return { match: { ...base, price: variant.price }, fastMultiplier: 1, windowTokens };
+    }
+  }
+  return { match: base, fastMultiplier: fast ? base.price.fastMultiplier ?? 1 : 1, windowTokens };
+}
+
+function callContext(
+  start: number,
+  end: number,
+  index: number,
+  count: number,
+  cap: number | undefined,
+  summarizedToFit: boolean,
+): number {
+  const ctx = summarizedToFit ? (index === 0 ? start : end) : start + ((end - start) * index) / count;
+  return Math.round(cap !== undefined ? Math.min(ctx, cap) : ctx);
+}
+
 export function estimateChat(
   record: ChatRecord,
   opts: EstimateOptions = DEFAULT_OPTIONS,
@@ -185,13 +228,8 @@ export function estimateChat(
     const model = t.user?.modelName ?? record.modelName ?? 'unknown';
     const sameAsConfigured = configured !== undefined && normalizeModel(model).startsWith(configured);
     const fast = sameAsConfigured && record.modelParams.fast === 'true';
-    let match = lookupPrice(model, opts.priceOverrides);
-    let fastMultiplier = 1;
-    if (fast) {
-      const fastMatch = lookupPrice(`${model}-fast`, opts.priceOverrides);
-      if (fastMatch.known && fastMatch.key !== match.key) match = fastMatch;
-      else fastMultiplier = match.price.fastMultiplier ?? 1;
-    }
+    const { match, fastMultiplier, windowTokens } = selectPrice(model, fast, record.modelParams.context, opts.priceOverrides);
+    const contextCap = sameAsConfigured ? windowTokens : undefined;
     if (!match.known) unknown.add(model);
     const price = match.price;
 
@@ -209,13 +247,15 @@ export function estimateChat(
         ? record.contextTokensUsed
         : startContext + outs.reduce((a, b) => a + b, 0) + TOOL_RESULT_GROWTH_TOKENS * segments.length);
     const compacted = endContext < startContext;
-    if (compacted) endContext = startContext;
+    // A context larger than the model's window was summarized before the model could see it,
+    // so only the summarization itself is priced at the window and the turn's calls at the result.
+    const summarizedToFit = compacted && contextCap !== undefined && startContext > contextCap;
 
     const ttl = opts.cacheTtlByModel[match.key] ?? opts.cacheTtlMs;
     let idleMs: number | undefined;
     const calls: CallEstimate[] = segments.map((seg, j) => {
       const { startMs, endMs } = timeBounds(seg);
-      const ctx = Math.round(startContext + ((endContext - startContext) * j) / segments.length);
+      const ctx = callContext(startContext, endContext, j, segments.length, contextCap, summarizedToFit);
       const gap = prev?.endMs === undefined || startMs === undefined ? undefined : startMs - prev.endMs;
       if (j === 0 && prev?.key === match.key) idleMs = gap;
       const cached = prev && prev.key === match.key && (gap === undefined || gap <= ttl) ? Math.min(prev.ctx, ctx) : 0;

@@ -139,7 +139,7 @@ For each turn, the tool reads the stored messages, reasoning, and tool calls and
 
 - **Input:** the context size, interpolated between the snapshots Cursor stores at each of your messages and at the end of the chat. Context the provider cached on the previous call is priced as a cache read, if the model is the same and the call starts within the cache lifetime (learned per model, or `cacheTtlMinutes`). The rest is priced as fresh input, or as a cache write where the provider charges for one.
 - **Output:** stored text, reasoning, and tool arguments, converted to tokens. When the reasoning text isn't stored, it is estimated from how long the model spent reasoning.
-- **Price:** the model's built-in or overridden price, including long-context and fast-mode multipliers, times the calibration factor.
+- **Price:** the model's built-in or overridden price, times the calibration factor. Fast mode and Grok's 500k context window use their own prices, and only when the chat is set to them. A turn whose context was compacted is priced at the size it was compacted to, plus one read of the old context.
 
 Moved chats are merged with their earlier copies so their history is counted once.
 
