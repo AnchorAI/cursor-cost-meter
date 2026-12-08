@@ -20,9 +20,19 @@ export function costLine(e: ChatEstimate): string {
   return parts.join(' ');
 }
 
-function time(ms?: number): string {
+function time(ms: number | undefined, withDate: boolean): string {
   if (ms === undefined) return '';
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const d = new Date(ms);
+  const clock = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (!withDate) return clock;
+  return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock}`;
+}
+
+function spansDays(e: ChatEstimate): boolean {
+  const times = e.turns.flatMap((t) => [t.startMs, t.endMs]).filter((ms): ms is number => ms !== undefined);
+  if (times.length < 2) return false;
+  const day = (ms: number) => new Date(ms).toDateString();
+  return day(Math.min(...times)) !== day(Math.max(...times));
 }
 
 export const ESTIMATE_METHOD_NOTE =
@@ -54,10 +64,10 @@ function escapeHtml(s: string): string {
 
 const TURN_HEADERS = ['Turn', 'Time', 'Model', 'Calls', 'Context', 'Cached in', 'Fresh in', 'Out', 'Cost'];
 
-function turnCells(t: TurnEstimate): string[] {
+function turnCells(t: TurnEstimate, withDate: boolean): string[] {
   return [
     String(t.index),
-    time(t.startMs),
+    time(t.startMs, withDate),
     `${t.model}${t.fast ? ' fast' : ''}${t.knownPrice ? '' : ' (no price)'}${t.included ? ' · pool' : ''}`,
     String(t.calls.length),
     `${tokens(t.startContext)} → ${tokens(t.endContext)}${t.compacted ? ' (compacted)' : ''}`,
@@ -89,8 +99,9 @@ function unknownModelsNote(e: ChatEstimate): string | undefined {
 
 function breakdownSection(e: ChatEstimate, depth: number): string {
   const h = depth === 0 ? 'h1' : 'h2';
+  const withDate = spansDays(e);
   const row = (t: TurnEstimate) =>
-    `<tr class="${t.inherited ? 'shared' : ''}">${turnCells(t).map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`;
+    `<tr class="${t.inherited ? 'shared' : ''}">${turnCells(t, withDate).map((c) => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`;
   const note = sharedNote(e);
   return [
     `<${h}>${escapeHtml(sectionTitle(e, depth))}</${h}>`,
@@ -121,8 +132,9 @@ ${[unknownModelsNote(e), ...notes].flatMap((n) => (n ? [`<p class="note">${escap
 export function breakdownMarkdown(e: ChatEstimate, depth = 0): string {
   const lines = [`${depth === 0 ? '##' : '###'} ${sectionTitle(e, depth)}`, '', summarySentence(e, (s) => `**${s}**`), ''];
   if (e.turns.length) {
+    const withDate = spansDays(e);
     lines.push(`| ${TURN_HEADERS.join(' | ')} |`, '|---:|---|---|---:|---:|---:|---:|---:|---:|');
-    for (const t of e.turns) lines.push(`| ${turnCells(t).join(' | ')} |`);
+    for (const t of e.turns) lines.push(`| ${turnCells(t, withDate).join(' | ')} |`);
     lines.push('');
   }
   const shared = sharedNote(e);
