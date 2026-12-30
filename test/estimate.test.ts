@@ -171,6 +171,23 @@ test('turns shared with the chat a fork came from are not counted again', () => 
   assert.ok(Math.abs(e.inheritedUsd - e.turns[0].costUsd) < 1e-12);
 });
 
+test('model ids carrying a -fast suffix use the fast price even when another model is configured', () => {
+  const t0 = 1_000_000;
+  const e = estimateChat(
+    record(
+      [
+        msg({ isUser: true, modelName: 'grok-4.7-high-fast', contextTokensAtCreation: 50_000, startedAtMs: t0 }),
+        msg({ hasText: true, textChars: 400, startedAtMs: t0 + 1000 }),
+      ],
+      { modelName: 'gemini-4-neon', contextTokensUsed: 50_200 },
+    ),
+  );
+  assert.equal(e.turns[0].fast, true);
+  assert.equal(e.turns[0].priceKey, 'grok-4-7');
+  // 50,000 fresh * $4/M + 120 out * $12/M ≈ $0.20144 (twice the non-fast $2/M rate)
+  assert.ok(e.turns[0].rawCostUsd > 0.18, `expected fast rate > $0.18, got ${e.turns[0].rawCostUsd}`);
+});
+
 test('price lookup normalizes ids and prefers the longest match', () => {
   assert.equal(lookupPrice('claude-opus-5-5-thinking-high').key, 'claude-opus-5-5');
   assert.equal(lookupPrice('Claude Opus 5.5').key, 'claude-opus-5-5');

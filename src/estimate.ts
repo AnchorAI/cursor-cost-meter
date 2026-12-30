@@ -185,10 +185,11 @@ function selectPrice(
 ): { match: ReturnType<typeof lookupPrice>; fastMultiplier: number; windowTokens: number | undefined } {
   const base = lookupPrice(model, overrides);
   const windowTokens = contextWindowTokens(context);
+  const baseKey = base.key;
   const candidates = [
-    windowTokens !== undefined && windowTokens >= 500_000 && fast ? `${model}-500k-fast` : undefined,
-    windowTokens !== undefined && windowTokens >= 500_000 ? `${model}-500k` : undefined,
-    fast ? `${model}-fast` : undefined,
+    windowTokens !== undefined && windowTokens >= 500_000 && fast ? `${baseKey}-500k-fast` : undefined,
+    windowTokens !== undefined && windowTokens >= 500_000 ? `${baseKey}-500k` : undefined,
+    fast ? `${baseKey}-fast` : undefined,
   ].filter((c): c is string => c !== undefined);
   for (const candidate of candidates) {
     const variant = lookupPrice(candidate, overrides);
@@ -226,8 +227,9 @@ export function estimateChat(
 
   raw.forEach((t, i) => {
     const model = t.user?.modelName ?? record.modelName ?? 'unknown';
-    const sameAsConfigured = configured !== undefined && normalizeModel(model).startsWith(configured);
-    const fast = sameAsConfigured && record.modelParams.fast === 'true';
+    const normModel = normalizeModel(model);
+    const sameAsConfigured = configured !== undefined && normModel.startsWith(configured);
+    const fast = (sameAsConfigured && record.modelParams.fast === 'true') || /(?:^|-)fast$/.test(normModel);
     const { match, fastMultiplier, windowTokens } = selectPrice(model, fast, record.modelParams.context, opts.priceOverrides);
     const contextCap = sameAsConfigured ? windowTokens : undefined;
     if (!match.known) unknown.add(model);

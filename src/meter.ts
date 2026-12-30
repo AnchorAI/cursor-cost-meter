@@ -1,19 +1,12 @@
 import { Db } from './db';
 import { ChatEstimate, estimateChat, EstimateOptions } from './estimate';
-import { ChatSummary, getChatSummary, loadChat, sharedHistory } from './store';
+import { chatChangeStamp, ChatSummary, getChatSummary, loadChat, sharedHistory } from './store';
 
 const MAX_SUBAGENT_DEPTH = 3;
 
 interface CacheEntry {
   stamp: string;
   estimate: ChatEstimate;
-}
-
-// Subagent records often keep an empty lastUpdatedAt while they run, so the record size is
-// part of the change signal.
-function changeStamp(db: Db, chat: ChatSummary): string {
-  const rows = db.all(`select length(value) n from cursorDiskKV where key = ?`, `composerData:${chat.id}`);
-  return `${chat.lastUpdatedAt}:${rows[0]?.n ?? 0}:${(chat.inheritsFrom ?? []).join(',')}`;
 }
 
 export class Meter {
@@ -33,7 +26,7 @@ export class Meter {
       this.optionsKey = key;
     }
 
-    const own = changeStamp(db, chat);
+    const own = chatChangeStamp(db, chat);
     const cached = this.cache.get(chat.id);
     const unchanged = cached?.stamp.startsWith(`${own}|`) === true;
     const record = unchanged ? undefined : loadChat(db, chat);

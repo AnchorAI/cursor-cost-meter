@@ -5,6 +5,7 @@ import * as path from 'node:path';
 export type Row = Record<string, unknown>;
 
 export interface Db {
+  readonly filePath?: string;
   all(sql: string, ...params: (string | number)[]): Row[];
   close(): void;
 }
@@ -32,6 +33,7 @@ export function openDb(file: string): Db {
   if (sqlite) {
     const db = new sqlite.DatabaseSync(file, { readOnly: true });
     return {
+      filePath: file,
       all: (sql, ...params) => db.prepare(sql).all(...params) as Row[],
       close: () => db.close(),
     };
@@ -42,6 +44,7 @@ export function openDb(file: string): Db {
 function openCliDb(file: string): Db {
   const uri = `file:${encodeURI(file)}?mode=ro`;
   return {
+    filePath: file,
     all(sql, ...params) {
       let i = 0;
       const bound = sql.replace(/\?/g, () => {

@@ -1,3 +1,14 @@
+import {
+  agentHostChangeStamp,
+  agentHostFirstBubbleId,
+  agentHostSharedHistory,
+  findAgentHostDir,
+  getAgentHostChatSummary,
+  hasAgentHostSession,
+  listAgentHostChats,
+  loadAgentHostChat,
+  loadDaemonIndex,
+} from './agentHost';
 import { Db, Row } from './db';
 
 export interface ChatSummary {
@@ -110,6 +121,24 @@ function firstBubbleId(db: Db, chatId: string): string | undefined {
   return str(data[0]?.id);
 }
 
+function mergeSummary(vscdb: ChatSummary | undefined, host: ChatSummary | undefined): ChatSummary | undefined {
+  if (!vscdb) return host;
+  if (!host) return vscdb;
+  const hostHasName = host.name !== 'Untitled chat';
+  return {
+    id: host.id,
+    name: hostHasName ? host.name : vscdb.name,
+    createdAt: host.createdAt || vscdb.createdAt,
+    lastUpdatedAt: Math.max(host.lastUpdatedAt, vscdb.lastUpdatedAt),
+    isArchived: host.isArchived,
+    isSubagent: host.isSubagent || vscdb.isSubagent,
+    subagentType: host.subagentType ?? vscdb.subagentType,
+    workspaceId: vscdb.workspaceId,
+    workspacePath: host.workspacePath ?? vscdb.workspacePath,
+    wasMoved: vscdb.wasMoved,
+  };
+}
+
 // Copies of a conversation (moves between workspaces, forks) keep the original message ids,
 // so chats that start with the same message share history.
 export function listChats(db: Db, opts: { limit: number; since?: number }): ChatSummary[] {
@@ -121,10 +150,30 @@ export function listChats(db: Db, opts: { limit: number; since?: number }): Chat
     // Over-fetch so that hiding superseded copies still fills the list.
     opts.limit * 2,
   );
-  const chats = rows.map(toSummary);
+  const byId = new Map<string, ChatSummary>();
+  for (const r of rows) {
+    const s = toSummary(r);
+    byId.set(s.id, s);
+  }
+
+  const agentHostDir = findAgentHostDir(db.filePath);
+  if (agentHostDir) {
+    const index = loadDaemonIndex(agentHostDir);
+    for (const s of listAgentHostChats(agentHostDir, { since: opts.since }, index)) {
+      byId.set(s.id, mergeSummary(byId.get(s.id), s)!);
+    }
+    for (const subId of index.subagentIds) byId.delete(subId);
+  }
+
+  const chats = [...byId.values()]
+    .sort((a, b) => (b.lastUpdatedAt || b.createdAt) - (a.lastUpdatedAt || a.createdAt))
+    .slice(0, opts.limit * 2);
+
   const groups = new Map<string, ChatSummary[]>();
   for (const c of chats) {
-    const first = firstBubbleId(db, c.id);
+    const first =
+      (agentHostDir && hasAgentHostSession(agentHostDir, c.id) ? agentHostFirstBubbleId(agentHostDir, c.id) : undefined) ??
+      firstBubbleId(db, c.id);
     if (!first) continue;
     groups.set(first, [...(groups.get(first) ?? []), c]);
   }
@@ -151,6 +200,11 @@ export function listChats(db: Db, opts: { limit: number; since?: number }): Chat
 }
 
 export function sharedHistory(db: Db, chatId: string): { userBubbleIds: string[]; subagentIds: string[] } {
+  const agentHostDir = findAgentHostDir(db.filePath);
+  if (agentHostDir && hasAgentHostSession(agentHostDir, chatId)) {
+    const host = agentHostSharedHistory(agentHostDir, chatId);
+    if (host) return host;
+  }
   const data = loadComposerData(db, chatId);
   return {
     userBubbleIds: loadHeaders(db, chatId, data)
@@ -162,7 +216,20 @@ export function sharedHistory(db: Db, chatId: string): { userBubbleIds: string[]
 
 export function getChatSummary(db: Db, id: string): ChatSummary | undefined {
   const rows = db.all(`select ${HEADER_COLUMNS} from composerHeaders where composerId = ?`, id);
-  return rows[0] ? toSummary(rows[0]) : undefined;
+  const vscdb = rows[0] ? toSummary(rows[0]) : undefined;
+  const agentHostDir = findAgentHostDir(db.filePath);
+  const host = agentHostDir ? getAgentHostChatSummary(agentHostDir, id) : undefined;
+  return mergeSummary(vscdb, host);
+}
+
+export function chatChangeStamp(db: Db, chat: ChatSummary): string {
+  const agentHostDir = findAgentHostDir(db.filePath);
+  const hostStamp = agentHostDir ? agentHostChangeStamp(agentHostDir, chat.id) : undefined;
+  if (hostStamp !== undefined) {
+    return `ah:${hostStamp}:${(chat.inheritsFrom ?? []).join(',')}`;
+  }
+  const rows = db.all(`select length(value) n from cursorDiskKV where key = ?`, `composerData:${chat.id}`);
+  return `${chat.lastUpdatedAt}:${rows[0]?.n ?? 0}:${(chat.inheritsFrom ?? []).join(',')}`;
 }
 
 // Moving a chat to another workspace copies it into a new record and archives the old one,
@@ -259,6 +326,15 @@ function loadHeaders(db: Db, chatId: string, data: any): any[] {
 const NON_FIXED_CATEGORY = /conversation|summar/i;
 
 export function loadChat(db: Db, summary: ChatSummary): ChatRecord | undefined {
+  const agentHostDir = findAgentHostDir(db.filePath);
+  if (agentHostDir && hasAgentHostSession(agentHostDir, summary.id)) {
+    const fallback = loadVscdbChat(db, summary);
+    return loadAgentHostChat(agentHostDir, summary, fallback);
+  }
+  return loadVscdbChat(db, summary);
+}
+
+function loadVscdbChat(db: Db, summary: ChatSummary): ChatRecord | undefined {
   const data = loadComposerData(db, summary.id);
   if (!data) return undefined;
 
