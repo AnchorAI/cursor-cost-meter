@@ -2,7 +2,7 @@
   "name": "cursor-cost-meter",
   "displayName": "Cursor Cost Meter",
   "description": "Estimates what each Cursor chat has cost so far, live, from Cursor's local chat records.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "local",
   "license": "UNLICENSED",
   "private": true,

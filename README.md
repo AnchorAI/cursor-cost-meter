@@ -36,10 +36,10 @@ npm install
 npm run package
 ```
 
-This builds `cursor-cost-meter-0.1.0.vsix`. Install it in Cursor in either of these ways:
+This builds `cursor-cost-meter-0.2.0.vsix`. Install it in Cursor in either of these ways:
 
 - Open the Extensions view, click the **⋯** menu at the top, choose **Install from VSIX…**, and pick the file.
-- Or, if the `cursor` command is on your PATH: `cursor --install-extension cursor-cost-meter-0.1.0.vsix`.
+- Or, if the `cursor` command is on your PATH: `cursor --install-extension cursor-cost-meter-0.2.0.vsix`.
 
 Then reload the window (Command Palette → **Developer: Reload Window**). The cost appears on the right of the status bar, and **Chat Costs** appears in the Explorer sidebar. The Agents Window has no status bar, so use an editor window, or the menu bar on macOS.
 
@@ -131,13 +131,15 @@ Default database locations:
 - **Linux:** `~/.config/Cursor/User/globalStorage/state.vscdb`
 - **macOS:** `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb`
 
+Newer Cursor versions migrate chats into per-session SQLite databases managed by `agent-host-daemon` (`~/.grok/agent-host-daemon/sessions/` or `~/.cursor/agent-host-daemon/sessions/`). The tool discovers that directory automatically from `agent-host-import-ledger.json` next to `state.vscdb` (or those default locations) and merges both stores.
+
 The extension also has `pollIntervalSeconds` (default 5) and `scope` (`window` or `all`).
 
 ## How the estimate works
 
 For each turn, the tool reads the stored messages, reasoning, and tool calls and splits them into model calls: one per agent step. For each call it estimates:
 
-- **Input:** the context size, interpolated between the snapshots Cursor stores at each of your messages and at the end of the chat. Context the provider cached on the previous call is priced as a cache read, if the model is the same and the call starts within the cache lifetime (learned per model, or `cacheTtlMinutes`). The rest is priced as fresh input, or as a cache write where the provider charges for one.
+- **Input:** the context size, interpolated between the snapshots Cursor stores at each of your messages and at the end of the chat (or reconstructed from stored prompt messages and compaction archive boundaries for `agent-host-daemon` sessions). Context the provider cached on the previous call is priced as a cache read, if the model is the same and the call starts within the cache lifetime (learned per model, or `cacheTtlMinutes`). The rest is priced as fresh input, or as a cache write where the provider charges for one.
 - **Output:** stored text, reasoning, and tool arguments, converted to tokens. When the reasoning text isn't stored, it is estimated from how long the model spent reasoning.
 - **Price:** the model's built-in or overridden price, times the calibration factor. Fast mode and Grok's 500k context window use their own prices, and only when the chat is set to them. A turn whose context was compacted is priced at the size it was compacted to, plus one read of the old context.
 
@@ -156,7 +158,8 @@ The code is in `src/`:
 | File | Role |
 |---|---|
 | `db.ts` | Read-only SQLite access. |
-| `store.ts` | Reads chats and messages from Cursor's records. |
+| `store.ts` | Reads and merges chats and messages from `state.vscdb` and `agent-host-daemon`. |
+| `agentHost.ts` | Reads per-session records from Cursor's `agent-host-daemon` store. |
 | `estimate.ts` | Splits turns into model calls and prices them. |
 | `pricing.ts` | Built-in price table. |
 | `calibration.ts` | CSV parsing and correction factors. |
